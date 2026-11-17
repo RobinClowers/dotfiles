@@ -56,6 +56,11 @@ require("smart_focus")
 -- Zoom (tmux: M-enter resize-pane -Z)
 rex.bind("alt+enter", "pane.zoom")
 
+-- Client default: cmd+enter splits the pane. The app replaces a built-in with a
+-- config-file binding (an unbind alone is not enough), so bind it to send the key
+-- through to the focused program instead.
+rex.bind("cmd+enter", "pane.send_key", { key = "cmd+enter" })
+
 -- Not ported from tmux.conf (no rex counterpart):
 --   bind p paste-buffer              -- rex has no paste action; paste with cmd+v
 --   bind -n M-space set -q status    -- no status-bar toggle action in rex
