@@ -13,3 +13,5 @@ config/zed/prompts/
 
 # For personal settings
 .envrc
+
+**/.claude/settings.local.json
