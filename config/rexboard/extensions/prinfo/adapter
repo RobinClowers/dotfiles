@@ -1,0 +1,189 @@
+#!/usr/bin/env -S python3 -I
+"""rexboard extension (contract 1): the GitHub PR each Claude Code pane is working on.
+
+Chain, all local files (no gh / network):
+  row key -> pid            (`rexboard ls --json`; extension requests carry no pid)
+  pid -> sessionId, cwd     (~/.claude/sessions/<pid>.json)
+  session -> PR url         (last "pr-link" record in the session transcript)
+  PR url -> state/checks    (`gh pr view`, cached: open PRs 60s, merged/closed 30min)
+
+The first three are Claude Code internal formats; expect breakage on upgrades.
+(~/.claude/gh-pr-status-cache.json looked promising but Claude Code no longer updates it.)
+Transcript offsets and PR status are cached in ~/.cache/rexboard-prinfo.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+CLAUDE = Path.home() / ".claude"
+CACHE_DIR = Path.home() / ".cache" / "rexboard-prinfo"
+CACHE = CACHE_DIR / "scan.json"
+STATUS_CACHE = CACHE_DIR / "status.json"
+REXBOARD = "/opt/homebrew/bin/rexboard"
+GH = "/opt/homebrew/bin/gh"
+TTL_OPEN, TTL_DONE = 60, 1800
+PASS = {"SUCCESS", "NEUTRAL", "SKIPPED"}
+FAIL = {"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}
+PR_LINK = b'"type":"pr-link"'
+
+
+def load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def pids_by_key():
+    try:
+        out = subprocess.run(
+            [REXBOARD, "ls", "--json"], capture_output=True, timeout=3, check=True
+        ).stdout
+        return {r["key"]: r.get("pid") for r in json.loads(out)}
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        print(f"rexboard ls failed: {e}", file=sys.stderr)
+        return {}
+
+
+def transcript_path(session_id, cwd):
+    slug = re.sub(r"[^A-Za-z0-9]", "-", cwd or "")
+    p = CLAUDE / "projects" / slug / f"{session_id}.jsonl"
+    if p.exists():
+        return p
+    found = list((CLAUDE / "projects").glob(f"*/{session_id}.jsonl"))
+    return found[0] if found else None
+
+
+def latest_pr(path, scan):
+    """Return the newest pr-link record's URL, scanning only bytes added since last run."""
+    key = str(path)
+    entry = scan.get(key, {"offset": 0, "pr": None})
+    try:
+        size = path.stat().st_size
+        if size < entry["offset"]:  # truncated/rewritten: rescan
+            entry = {"offset": 0, "pr": None}
+        if size > entry["offset"]:
+            with open(path, "rb") as f:
+                f.seek(entry["offset"])
+                data = f.read(size - entry["offset"])
+            # only consume complete lines so a half-written record is retried next run
+            end = data.rfind(b"\n") + 1
+            for line in data[:end].splitlines():
+                if PR_LINK in line:
+                    try:
+                        entry["pr"] = json.loads(line).get("prUrl") or entry["pr"]
+                    except ValueError:
+                        pass
+            entry["offset"] += end
+    except OSError:
+        pass
+    scan[key] = entry
+    return entry["pr"]
+
+
+def gh_status(url):
+    try:
+        out = subprocess.run(
+            [GH, "pr", "view", url, "--json", "state,isDraft,title,reviewDecision,statusCheckRollup"],
+            capture_output=True, timeout=6, check=True,
+        ).stdout
+        d = json.loads(out)
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        print(f"gh pr view {url} failed: {e}", file=sys.stderr)
+        return None
+    checks = {"passed": 0, "failed": 0, "pending": 0}
+    for c in d.get("statusCheckRollup") or []:
+        result = (c.get("conclusion") or c.get("state") or "").upper()
+        checks["passed" if result in PASS else "failed" if result in FAIL else "pending"] += 1
+    state = (d.get("state") or "").lower()
+    if state == "open" and d.get("isDraft"):
+        state = "draft"
+    return {"state": state, "title": d.get("title"), "review": d.get("reviewDecision"), "checks": checks}
+
+
+def refresh_statuses(urls):
+    cache = load_json(STATUS_CACHE, {})
+    now = time.time()
+    stale = [
+        u for u in urls
+        if u not in cache
+        or now - cache[u]["at"] > (TTL_OPEN if cache[u]["data"]["state"] in ("open", "draft") else TTL_DONE)
+    ]
+    if stale:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for u, data in zip(stale, pool.map(gh_status, stale)):
+                if data:
+                    cache[u] = {"at": now, "data": data}
+    cache = {u: v for u, v in cache.items() if u in urls}
+    write_json(STATUS_CACHE, cache)
+    return {u: v["data"] for u, v in cache.items()}
+
+
+def fields_for(pr_url, st):
+    m = re.search(r"/pull/(\d+)", pr_url)
+    fields = {"pr": f"#{m.group(1)}" if m else pr_url[-128:], "pr-url": pr_url[:128]}
+    if st:
+        fields["pr-state"] = st["state"] or None
+        c = st["checks"]
+        parts = []
+        if c["failed"]:
+            parts.append(f"{c['failed']}✗")
+        if c["pending"]:
+            parts.append(f"{c['pending']}…")
+        if c["passed"]:
+            parts.append(f"{c['passed']}✓")
+        fields["checks"] = " ".join(parts) or None
+        review = {"APPROVED": "approved", "CHANGES_REQUESTED": "changes", "REVIEW_REQUIRED": "pending"}
+        fields["review"] = review.get(st["review"]) or None
+        fields["pr-title"] = (st["title"] or "")[:128] or None
+    return fields
+
+
+def write_json(path, obj):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(obj))
+    tmp.replace(path)
+
+
+def main():
+    req = json.load(sys.stdin)
+    rows = [
+        r for r in req.get("rows", [])
+        if r.get("harness") == "claude-code" and r.get("host") == "local"
+    ]
+    answer = {"contract": 1, "rows": {}}
+    if rows:
+        pids = pids_by_key()
+        scan = load_json(CACHE, {})
+        live = set()
+        prs = {}
+        for r in rows:
+            pid = pids.get(r["key"])
+            sess = load_json(CLAUDE / "sessions" / f"{pid}.json", None) if pid else None
+            if not sess or not sess.get("sessionId"):
+                continue
+            path = transcript_path(sess["sessionId"], sess.get("cwd"))
+            if not path:
+                continue
+            live.add(str(path))
+            pr = latest_pr(path, scan)
+            if pr:
+                prs[r["key"]] = pr
+        # drop offsets for transcripts no longer on the board
+        write_json(CACHE, {k: v for k, v in scan.items() if k in live})
+        status = refresh_statuses(set(prs.values()))
+        for key, pr in prs.items():
+            answer["rows"][key] = {"fields": fields_for(pr, status.get(pr))}
+    json.dump(answer, sys.stdout)
+
+
+if __name__ == "__main__":
+    main()

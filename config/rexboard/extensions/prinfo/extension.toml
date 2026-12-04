@@ -1,0 +1,41 @@
+name = "prinfo"
+contract = 1
+description = "The GitHub PR each Claude Code pane is working on, from Claude's own pr-link records"
+cmd = ["./adapter"]
+every = 15
+timeout = 10
+
+[[fields]]
+name = "pr"
+title = "PR"
+width = 7
+
+[[fields]]
+name = "pr-state"
+title = "PR-STATE"
+width = 9
+
+[[fields]]
+name = "checks"
+title = "CHECKS"
+width = 10
+
+[[fields]]
+name = "review"
+title = "REVIEW"
+width = 9
+
+[[fields]]
+name = "pr-title"
+title = "PR-TITLE"
+hidden = true
+
+# Shown (not hidden) so the full URL is on the turn card, where Rex's own URL
+# detection makes it Cmd+Clickable. rexboard strips OSC 8 from cells, and cuts
+# values over 24 columns with "…" (a broken link), so the fixed width makes the
+# column show whole or drop; being last, it drops first on narrow boards.
+[[fields]]
+name = "pr-url"
+title = "PR-URL"
+width = 60
+
