@@ -15,3 +15,5 @@ config/zed/prompts/
 .envrc
 
 **/.claude/settings.local.json
+.claude/worktrees
+.pi/tasks
