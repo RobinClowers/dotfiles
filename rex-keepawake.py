@@ -571,7 +571,7 @@ def amph_script(action):
     if action == "end":
         return AMPH_END
     return ('tell application "Amphetamine" to start new session with options '
-            '{duration:%d, interval:"minutes", displaySleepAllowed:true}' % ROLL_MIN)
+            '{duration:%d, interval:minutes, displaySleepAllowed:true}' % ROLL_MIN)
 
 
 def amph_run(action):
