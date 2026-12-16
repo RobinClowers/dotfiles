@@ -17,6 +17,7 @@
     "https://json.schemastore.org": true,
     "https://spec.openapis.org": true,
     "https://opencode.ai": true,
-    "https://models.dev": true
+    "https://models.dev": true,
+    "https://pi.dev": true
   }
 }
