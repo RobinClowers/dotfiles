@@ -1,17 +1,30 @@
 #!/usr/bin/env -S python3 -I
-"""rexboard extension (contract 1): the GitHub PR each Claude Code pane is working on.
+"""rexboard extension (contract 1): the GitHub PR each Claude Code or Pi pane is working on.
 
-Chain, all local files (no gh / network):
+Claude Code chain, all local files (no gh / network):
   row key -> pid            (`rexboard ls --json`; extension requests carry no pid)
   pid -> sessionId, cwd     (~/.claude/sessions/<pid>.json)
   session -> PR url         (last "pr-link" record in the session transcript)
-  PR url -> state/checks    (`gh pr view`, cached: open PRs 60s, merged/closed 30min)
 
-The first three are Claude Code internal formats; expect breakage on upgrades.
+Pi chain:
+  pid -> session id, cwd    (~/.pi/agent/peers/*.json, indexed by pid; the peer
+                             token is dropped on load)
+  session -> PR url         (last github pull URL in a user message of the
+                             transcript ~/.pi/agent/sessions/*/*_<id>.jsonl)
+               or else     the PR of the cwd's checked-out branch (`gh pr view`,
+                             cached: found 5min, none 60s; skipped on main/master)
+
+PR url -> state/checks    (`gh pr view`, cached: open PRs 60s, merged/closed 30min)
+
+The session formats are Claude Code / Pi internals; expect breakage on upgrades.
 (~/.claude/gh-pr-status-cache.json looked promising but Claude Code no longer updates it.)
-Transcript offsets and PR status are cached in ~/.cache/rexboard-prinfo.
+Transcript offsets, branch resolution and PR status are cached in ~/.cache/rexboard-prinfo.
+
+`--selftest` runs this file's own regression checks (synthetic fixtures in a tempdir,
+no network) and never runs for the daemon, which invokes the adapter without arguments.
 """
 
+import glob
 import json
 import os
 import re
@@ -22,21 +35,32 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 CLAUDE = Path.home() / ".claude"
+PI = Path.home() / ".pi" / "agent"
 CACHE_DIR = Path.home() / ".cache" / "rexboard-prinfo"
 CACHE = CACHE_DIR / "scan.json"
 STATUS_CACHE = CACHE_DIR / "status.json"
+BRANCH_CACHE = CACHE_DIR / "branch.json"
 REXBOARD = "/opt/homebrew/bin/rexboard"
 GH = "/opt/homebrew/bin/gh"
+GIT = "/usr/bin/git"
 TTL_OPEN, TTL_DONE = 60, 1800
+TTL_BRANCH_FOUND, TTL_BRANCH_NONE = 300, 60
 PASS = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 FAIL = {"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}
+NO_PR = b"no pull requests found"
 PR_LINK = b'"type":"pr-link"'
+USER_LINE = b'"role":"user"'
+PULL_URL = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)")
+# main/master carry no per-pane PR; resolving them costs a gh call per pane per run
+SKIP_BRANCHES = ("HEAD", "main", "master")
+PEER_FIELDS = ("pid", "id", "cwd", "updatedAt")
+DIAG = 200  # cap on one gh failure's stderr excerpt in the log
 
 
-def load_json(path, default):
+def load_json(path, default, object_pairs_hook=None):
     try:
         with open(path) as f:
-            return json.load(f)
+            return json.load(f, object_pairs_hook=object_pairs_hook)
     except (OSError, ValueError):
         return default
 
@@ -86,6 +110,163 @@ def latest_pr(path, scan):
         pass
     scan[key] = entry
     return entry["pr"]
+
+
+def peer_fields(pairs):
+    """object_pairs_hook for peer records: build only the fields prinfo reads, so the
+    auth token is dropped as the record is decoded and never sits in a dict."""
+    return {k: v for k, v in pairs if k in PEER_FIELDS}
+
+
+def pi_peers_by_pid():
+    """Index ~/.pi/agent/peers/*.json by pid, keeping only id/cwd/updatedAt so the
+    token is never held, logged or cached. Several records can share one pid
+    (a session and its in-process subagents)."""
+    by_pid = {}
+    for path in (PI / "peers").glob("*.json"):
+        rec = load_json(path, None, peer_fields)
+        pid = rec.get("pid") if isinstance(rec, dict) else None
+        if not (isinstance(pid, int) and not isinstance(pid, bool) and pid > 0):
+            continue
+        upd = rec.get("updatedAt")
+        by_pid.setdefault(pid, []).append(
+            {"id": rec.get("id"), "cwd": rec.get("cwd"),
+             "updatedAt": upd if isinstance(upd, (int, float)) and not isinstance(upd, bool) else 0}
+        )
+    return by_pid
+
+
+def pi_transcript(session_id):
+    if not isinstance(session_id, str) or not session_id or "/" in session_id:
+        return None  # an id is a single path component; anything else names no transcript
+    found = sorted(glob.glob(str(PI / "sessions" / "*" / f"*_{glob.escape(session_id)}.jsonl")))
+    return Path(found[0]) if found else None
+
+
+def pi_session(pid, peers):
+    """Pick this pid's peer record and its transcript: a record with a transcript
+    wins, ties break by the most recent updatedAt (then id). Transcript is None
+    when the record's id is empty or invalid or its transcript file doesn't exist yet."""
+    cands = []
+    for rec in peers.get(pid, []):
+        sid = rec["id"]
+        path = pi_transcript(sid)
+        cands.append(((path is not None, rec["updatedAt"] or 0, str(sid or "")), path, rec))
+    if not cands:
+        return None, None
+    _, path, rec = max(cands, key=lambda c: c[0])
+    return rec, path
+
+
+def user_pr(content):
+    """The last github pull URL in a user message's content (a string, or a list
+    of typed parts such as {"type": "text", "text": ...})."""
+    if isinstance(content, str):
+        texts = [content]
+    elif isinstance(content, list):
+        texts = [p.get("text") for p in content if isinstance(p, dict) and p.get("type") == "text"]
+    else:
+        texts = []
+    found = [m for t in texts if isinstance(t, str) for m in PULL_URL.finditer(t)]
+    return f"https://github.com/{found[-1].group(1)}/pull/{found[-1].group(2)}" if found else None
+
+
+def pi_latest_pr(path, scan):
+    """Return the last pull URL posted in a user message, scanning only bytes
+    added since last run. Lines that merely quote a user message (tool results,
+    assistant output) carry no weight: only real user messages are parsed."""
+    key = str(path)
+    entry = scan.get(key, {"offset": 0, "pr": None})
+    try:
+        size = path.stat().st_size
+        if size < entry["offset"]:  # truncated/rewritten: rescan
+            entry = {"offset": 0, "pr": None}
+        if size > entry["offset"]:
+            with open(path, "rb") as f:
+                f.seek(entry["offset"])
+                data = f.read(size - entry["offset"])
+            # only consume complete lines so a half-written record is retried next run
+            end = data.rfind(b"\n") + 1
+            for line in data[:end].splitlines():
+                if USER_LINE not in line or b"/pull/" not in line:  # cheap prefilter
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                msg = obj.get("message") if isinstance(obj, dict) and obj.get("type") == "message" else None
+                if isinstance(msg, dict) and msg.get("role") == "user":
+                    entry["pr"] = user_pr(msg.get("content")) or entry["pr"]
+            entry["offset"] += end
+    except OSError:
+        pass
+    scan[key] = entry
+    return entry["pr"]
+
+
+def current_branch(cwd):
+    """The branch checked out in cwd, or None when there is none worth resolving."""
+    try:
+        out = subprocess.run(
+            [GIT, "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True, timeout=2, check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    branch = out.decode(errors="replace").strip()
+    return branch if branch and branch not in SKIP_BRANCHES else None
+
+
+def branch_pr(cwd):
+    """The PR for the branch checked out in cwd (no PR / any failure: None)."""
+    try:
+        out = subprocess.run(
+            [GH, "pr", "view", "--json", "url"], cwd=cwd, capture_output=True, timeout=3, check=True,
+        ).stdout
+        m = PULL_URL.search(json.loads(out)["url"])
+    except subprocess.CalledProcessError as e:
+        if NO_PR not in e.stderr:  # "no pull requests found" is the normal answer
+            print(gh_failure(cwd, e.stderr), file=sys.stderr)
+        return None
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as e:
+        print(gh_failure(cwd, e), file=sys.stderr)
+        return None
+    return f"https://github.com/{m.group(1)}/pull/{m.group(2)}" if m else None
+
+
+def gh_failure(cwd, detail):
+    """One bounded log line for a failed gh call: whitespace collapsed, capped."""
+    if isinstance(detail, bytes):  # subprocess stderr
+        detail = detail.decode(errors="replace")
+    where = " ".join(str(cwd).split())[:DIAG]  # a cwd with newlines must not make this multiline
+    return f"gh pr view ({where}) failed: {' '.join(str(detail).split())[:DIAG]}"
+
+
+def branch_urls(cwds):
+    """Map each cwd to the PR URL of its checked-out branch (None when it has
+    none), resolving stale cwds in parallel and caching them in branch.json.
+    A cwd that is not a non-empty string is ignored rather than resolved."""
+    cache = load_json(BRANCH_CACHE, {})
+    now = time.time()
+    live, stale, urls = set(), [], {}
+    for cwd in sorted({c for c in cwds if isinstance(c, str) and c}):
+        branch = current_branch(cwd) if os.path.isdir(cwd) else None
+        if not branch:
+            continue
+        key = f"branch:{cwd}:{branch}"
+        live.add(key)
+        hit = cache.get(key)
+        if hit and now - hit["at"] <= (TTL_BRANCH_FOUND if hit["url"] else TTL_BRANCH_NONE):
+            urls[cwd] = hit["url"]
+        else:
+            stale.append((key, cwd))
+    if stale:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for (key, cwd), url in zip(stale, pool.map(branch_pr, (cwd for _, cwd in stale))):
+                cache[key] = {"at": now, "url": url}
+                urls[cwd] = url
+    write_json(BRANCH_CACHE, {k: v for k, v in cache.items() if k in live})
+    return urls
 
 
 def gh_status(url):
@@ -148,24 +329,24 @@ def fields_for(pr_url, st):
 
 def write_json(path, obj):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
+    # pid-suffixed so `rexboard serve` and a manual `ext test` never race on replace()
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(obj))
     tmp.replace(path)
 
 
 def main():
     req = json.load(sys.stdin)
-    rows = [
-        r for r in req.get("rows", [])
-        if r.get("harness") == "claude-code" and r.get("host") == "local"
-    ]
+    local = [r for r in req.get("rows", []) if r.get("host") == "local"]
     answer = {"contract": 1, "rows": {}}
-    if rows:
+    claude_rows = [r for r in local if r.get("harness") == "claude-code"]
+    pi_rows = [r for r in local if r.get("harness") == "pi"]
+    if claude_rows or pi_rows:  # anything else is a read-only no-op: no ls, no cache writes
         pids = pids_by_key()
         scan = load_json(CACHE, {})
         live = set()
         prs = {}
-        for r in rows:
+        for r in claude_rows:
             pid = pids.get(r["key"])
             sess = load_json(CLAUDE / "sessions" / f"{pid}.json", None) if pid else None
             if not sess or not sess.get("sessionId"):
@@ -177,13 +358,291 @@ def main():
             pr = latest_pr(path, scan)
             if pr:
                 prs[r["key"]] = pr
+        fallback = []
+        peers = pi_peers_by_pid() if pi_rows else {}
+        for r in pi_rows:
+            rec, path = pi_session(pids.get(r["key"]), peers)
+            if not rec:
+                continue
+            pr = pi_latest_pr(path, scan) if path else None
+            if path:
+                live.add(str(path))
+            if pr:
+                prs[r["key"]] = pr
+            elif isinstance(rec["cwd"], str) and rec["cwd"]:
+                fallback.append((r["key"], rec["cwd"]))
         # drop offsets for transcripts no longer on the board
         write_json(CACHE, {k: v for k, v in scan.items() if k in live})
-        status = refresh_statuses(set(prs.values()))
-        for key, pr in prs.items():
-            answer["rows"][key] = {"fields": fields_for(pr, status.get(pr))}
+        if fallback:
+            urls = branch_urls([cwd for _, cwd in fallback])
+            for key, cwd in fallback:
+                if urls.get(cwd):
+                    prs[key] = urls[cwd]
+        if prs:
+            status = refresh_statuses(set(prs.values()))
+            for key, pr in prs.items():
+                answer["rows"][key] = {"fields": fields_for(pr, status.get(pr))}
     json.dump(answer, sys.stdout)
 
 
+def selftest():
+    """Regression checks for --selftest: synthetic peer records, transcripts and a
+    throwaway git repo under a tempdir, with this module's path and call globals
+    patched so nothing real is read, written or called. No network. Prints
+    PASS/FAIL per check (names only, never values) and returns a process exit code."""
+    import contextlib
+    import io
+    import shutil
+    import tempfile
+    import uuid
+
+    failures = []
+
+    def check(name, fn, want):
+        try:
+            got = fn()
+        except Exception as e:  # a regression FAILs its check instead of aborting the suite
+            got = f"{type(e).__name__}: {e}"
+        failed = got != want
+        if failed:
+            failures.append(name)
+        print(f"{'FAIL' if failed else 'PASS'} {name}")
+
+    @contextlib.contextmanager
+    def patched(**overrides):
+        saved = {k: globals()[k] for k in overrides}
+        globals().update(overrides)
+        try:
+            yield
+        finally:
+            globals().update(saved)
+
+    def run_main(req):
+        """main() on a JSON request: (stdout, stderr); a raised error joins stderr."""
+        out, err = io.StringIO(), io.StringIO()
+        real_stdin, sys.stdin = sys.stdin, io.StringIO(json.dumps(req))
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                main()
+        except Exception as e:
+            err.write(f"{type(e).__name__}: {e}")
+        finally:
+            sys.stdin = real_stdin
+        return out.getvalue(), err.getvalue()
+
+    def msg(role, content):
+        return json.dumps({"type": "message", "message": {"role": role, "content": content}}, separators=(",", ":"))
+
+    real_subprocess = subprocess
+    URL1 = "https://github.com/o/r/pull/1"
+    URL3 = "https://github.com/o/r/pull/3"
+    status = {"state": "open", "title": "t", "review": None, "checks": {"passed": 1, "failed": 0, "pending": 0}}
+
+    tmp = tempfile.mkdtemp(prefix="rexboard-prinfo-selftest-")
+    try:
+        root = Path(tmp)
+        pi = root / "pi"
+        (pi / "peers").mkdir(parents=True)
+        (pi / "sessions" / "d").mkdir(parents=True)
+        cache, no_cache = root / "cache", root / "no-cache"
+        cache.mkdir()
+        no_cache.mkdir()
+        sentinel = "prinfo-selftest-token-" + uuid.uuid4().hex
+
+        def peer(pid, sid, upd=0, cwd=None):
+            rec = {"pid": pid, "id": sid, "cwd": cwd, "updatedAt": upd, "token": sentinel}
+            (pi / "peers" / f"{pid}-{sid or 'none'}-{upd}.json").write_text(json.dumps(rec))
+
+        def transcript(sid, text):
+            path = pi / "sessions" / "d" / f"2026-01-01T00-00-00-000Z_{sid}.jsonl"
+            path.write_text(text)
+            return path
+
+        repo = root / "repo"
+        repo.mkdir()
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull}  # the host's git config must not break this
+        git = lambda *args: real_subprocess.run([GIT, *args], env=env, check=True)
+        git("init", "-q", str(repo))
+        git("-C", str(repo), "symbolic-ref", "HEAD", "refs/heads/wip")
+        git("-C", str(repo), "-c", "user.name=selftest", "-c", "user.email=selftest@invalid",
+            "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "init")
+
+        def cache_files(d):
+            return sorted(p.name for p in d.iterdir())
+
+        # ---- main() end to end on the synthetic board (finding 1 and the token sentinel)
+        quoted = msg("toolResult", [{"type": "text", "text": msg("user", URL3)}])
+        structured = msg("toolResult", [{"type": "text", "text": "x"}, {"role": "user", "content": URL3}])
+        transcript("aaaaaaaa", "\n".join([
+            json.dumps({"type": "session", "id": "aaaaaaaa", "cwd": str(root)}, separators=(",", ":")),
+            quoted, structured,
+            msg("user", [{"type": "text", "text": f"please review {URL1}#discussion_r9"}]),
+        ]) + "\n")
+        peer(1, "aaaaaaaa", 10)                    # transcript-resolved; cwd is None
+        peer(2, "", 20, cwd=str(repo))              # branch fallback (wip)
+        peer(3, "", 30, cwd=None)                   # no transcript, cwd None
+        peer(4, "", 40, cwd="")                     # no transcript, cwd ""
+        peer(5, "", 50, cwd=["not", "a", "path"])
+        row = lambda key, harness: {"key": key, "host": "local", "harness": harness}
+        with patched(PI=pi, CLAUDE=root / "claude", CACHE_DIR=cache, CACHE=cache / "scan.json",
+                     STATUS_CACHE=cache / "status.json", BRANCH_CACHE=cache / "branch.json",
+                     pids_by_key=lambda: {"k1": 1, "k2": 2, "k3": 3, "k4": 4, "k5": 5, "k6": 99},
+                     gh_status=lambda url: status, branch_pr=lambda cwd: URL3):
+            out, err = run_main({"rows": [row("k1", "pi"), row("k2", "pi"), row("k3", "pi"), row("k4", "pi"),
+                                     row("k5", "pi"), row("k6", "claude-code")]})
+        try:
+            fields = {k: v["fields"] for k, v in json.loads(out)["rows"].items()}
+        except ValueError:
+            fields = {}
+        check("finding 1: rows with None/empty/non-string cwd never crash main; other panes keep their fields",
+              lambda: sorted(fields), ["k1", "k2"])
+        check("transcript row and branch row both resolve; URLs canonical",
+              lambda: [fields[k]["pr-url"] for k in ("k1", "k2")], [URL1, URL3])
+        check("token sentinel absent from stdout", lambda: sentinel in out, False)
+        check("token sentinel absent from stderr", lambda: sentinel in err, False)
+        check("the end-to-end run wrote all three cache files", lambda: cache_files(cache), ["branch.json", "scan.json", "status.json"])
+        check("token sentinel absent from every cache file",
+              lambda: sentinel in "".join(p.read_text() for p in cache.iterdir()), False)
+
+        # ---- finding 1: branch_urls filters its own input
+        plain = lambda cwd: URL3
+        with patched(BRANCH_CACHE=cache / "branch.json", current_branch=lambda cwd: "wip", branch_pr=plain):
+            check("finding 1: branch_urls ignores None/empty/non-string cwds next to a real one",
+                  lambda: branch_urls([None, "", str(repo), 7, ["x"], {"a": 1}]), {str(repo): URL3})
+            check("finding 1: branch_urls with only unusable cwds is an empty map, no crash",
+                  lambda: branch_urls([None, "", 7, ["x"]]), {})
+
+        # ---- finding 2: empty or non-matching requests are read-only no-ops
+        ls_calls = []
+
+        def counting_pids():
+            ls_calls.append(1)
+            return {}
+        with patched(PI=pi, CLAUDE=root / "claude", pids_by_key=counting_pids,
+                     CACHE_DIR=no_cache, CACHE=no_cache / "scan.json",
+                     STATUS_CACHE=no_cache / "status.json", BRANCH_CACHE=no_cache / "branch.json"):
+            for name, req in (("empty request", {"rows": []}),
+                              ("no local claude-code/pi rows",
+                               {"rows": [{"key": "x", "host": "local", "harness": "opencode"},
+                                         {"key": "y", "host": "sbx", "harness": "pi"}]})):
+                check(f"finding 2: {name} answers contract 1 with no rows",
+                      lambda req=req: run_main(req), ('{"contract": 1, "rows": {}}', ""))
+            check("finding 2: those requests never call rexboard ls", lambda: len(ls_calls), 0)
+            check("finding 2: those requests create no cache file", lambda: cache_files(no_cache), [])
+            run_main({"rows": [row("k", "pi")]})  # a real pi row, unknown pid
+            check("finding 2: a request with a pi row still calls rexboard ls once", lambda: len(ls_calls), 1)
+            check("finding 2: a non-empty request keeps the scan.json write",
+                  lambda: (cache_files(no_cache), (no_cache / "scan.json").read_text()), (["scan.json"], "{}"))
+
+        # ---- transcript scan: last user message wins, quoted lines never count
+        t = root / "t.jsonl"
+        scan = {}
+        t.write_text("\n".join([
+            msg("assistant", 'the user said {"role":"user"} earlier, see ' + URL3),
+            quoted,
+            structured,
+            msg("user", [{"type": "toolResult", "toolName": "Read", "result": URL3}]),
+        ]) + "\n")
+        check("assistant/toolResult lines quoting a user message with a PR url do not latch",
+              lambda: pi_latest_pr(t, scan), None)
+        with open(t, "a") as f:
+            f.write('{"type":"message","message":{"role":"user","content":"see ')
+        check("a half-written line is not consumed", lambda: pi_latest_pr(t, scan), None)
+        check("offset stops at the last complete line", lambda: 0 < scan[str(t)]["offset"] < t.stat().st_size, True)
+        with open(t, "a") as f:
+            f.write(URL1 + '/files#discussion_r1 now"}}\n')
+        check("the completed user line latches, normalized", lambda: pi_latest_pr(t, scan), URL1)
+        with open(t, "a") as f:
+            f.write(msg("user", [{"type": "text", "text": f"a http://github.com/o/r/pull/5 then {URL3}?x=1"}]) + "\n")
+        check("last match wins across user messages", lambda: pi_latest_pr(t, scan), URL3)
+        t.write_text(msg("user", "first " + URL1) + "\n")
+        check("a rewritten (shorter) transcript rescans from the start", lambda: pi_latest_pr(t, scan), URL1)
+
+        # ---- URL normalization
+        for name, text, want in (("fragment", f"x {URL1}#discussion_r1 y", URL1),
+                                ("/files suffix", f"x {URL1}/files y", URL1),
+                                ("trailing dot", f"x ({URL1}.), done", URL1)):
+            check(f"URL normalization drops {name}", lambda text=text: user_pr(text), want)
+
+        # ---- peer ranking and index hardening
+        transcript("bbbbbbbb", "")
+        transcript("cccccccc", "")
+        transcript("dddddddd", "")
+        peer(10, "bbbbbbbb", 10)                  # has a transcript, older
+        peer(10, "", 20)                        # newer, no transcript
+        peer(20, "cccccccc", 10)                  # both have transcripts
+        peer(20, "dddddddd", 30)
+        peer(30, "", 10, cwd=str(repo))        # no id: record kept for its cwd
+        peer(True, "eeeeeeee", 10)              # a bool is not a pid
+        for name, text in (("bad-json.json", "{not json"), ("list.json", "[1]"),
+                           ("no-pid.json", '{"id": "x"}'), ("unhashable-pid.json", '{"pid": [1], "id": "x"}'),
+                           ("zero-pid.json", '{"pid": 0, "id": "x"}')):
+            (pi / "peers" / name).write_text(text)
+        decoy = pi / "sessions" / "d" / "x_a"  # d/x_a/b.jsonl is what sessions/*/*_a/b.jsonl
+        decoy.mkdir()                         # matches for an unguarded id of "a/b"
+        (decoy / "b.jsonl").write_text("")
+        with patched(PI=pi):  # the synthetic registry, not the real one
+            peers = pi_peers_by_pid()
+            session = lambda pid: (lambda c: (c[0]["id"] if c[0] else None, c[1].name if c[1] else None))(pi_session(pid, peers))
+            check("a record with a transcript outranks a newer one without", lambda: session(10), ("bbbbbbbb", "2026-01-01T00-00-00-000Z_bbbbbbbb.jsonl"))
+            check("two transcripts: the most recent updatedAt wins", lambda: session(20), ("dddddddd", "2026-01-01T00-00-00-000Z_dddddddd.jsonl"))
+            check("a record with an empty id yields no transcript but keeps its cwd",
+                  lambda: pi_session(30, peers), ({"id": "", "cwd": str(repo), "updatedAt": 10}, None))
+            check("an unknown pid yields nothing", lambda: pi_session(99, peers), (None, None))
+            check("a bool pid is not indexed (pid 1 keeps its single real record); neither are zero and unhashable pids", lambda: [len(peers[1]), 0 in peers], [1, False])
+            check("corrupt peer files are skipped, valid ones kept", lambda: sorted(peers), [1, 2, 3, 4, 5, 10, 20, 30])
+            check("an id containing a slash, or empty, names no transcript (a nested decoy exists)",
+                  lambda: [pi_transcript("../x"), pi_transcript("a/b"), pi_transcript("")], [None, None, None])
+            check("every peer index record keeps exactly id/cwd/updatedAt",
+                  lambda: sorted({tuple(sorted(r)) for rs in peers.values() for r in rs}), [("cwd", "id", "updatedAt")])
+            check("peer index holds the expected synthetic records",
+                  lambda: peers[2], [{"id": "", "cwd": str(repo), "updatedAt": 20}])
+            check("token sentinel absent from the peer index", lambda: sentinel in json.dumps(peers), False)
+            sample = pi / "peers" / "1-aaaaaaaa-10.json"
+            check("decode-time hook drops the token from a raw peer record (file does carry the sentinel)",
+                  lambda: (load_json(sample, None, peer_fields), sentinel in sample.read_text()),
+                  ({"pid": 1, "id": "aaaaaaaa", "cwd": None, "updatedAt": 10}, True))
+
+        # ---- gh diagnostics are bounded; the no-PR answer stays quiet
+        class FakeSubprocess:
+            CalledProcessError = real_subprocess.CalledProcessError
+            SubprocessError = real_subprocess.SubprocessError
+
+            def __init__(self, ret):
+                self.ret = ret
+
+            def run(self, *args, **kw):
+                if kw.get("check") and self.ret.returncode:
+                    raise real_subprocess.CalledProcessError(self.ret.returncode, args, self.ret.stdout, self.ret.stderr)
+                return self.ret
+
+        def loud(cwd):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                value = branch_pr(cwd)
+            return value, err.getvalue()
+        no_pr = real_subprocess.CompletedProcess(None, 1, b"", b'no pull requests found for branch "wip"')
+        failing = real_subprocess.CompletedProcess(None, 1, b"", (b"E" * 5000 + b"\n") * 3)
+        with patched(subprocess=FakeSubprocess(no_pr)):
+            check("no PR for the branch is a quiet None", lambda: loud(str(repo)), (None, ""))
+        with patched(subprocess=FakeSubprocess(failing)):
+            excerpt = lambda r: (r[0], len(r[1]) <= 2 * DIAG + 25, "\n" not in r[1].strip(), r[1].split("failed: ", 1)[1].strip())
+            check("a gh failure returns None with one bounded single-line diagnostic (excerpt capped at DIAG)",
+                  lambda: excerpt(loud(str(repo))), (None, True, True, "E" * DIAG))
+        check("a cwd with newlines gives a single-line diagnostic",
+              lambda: (lambda line: ("\n" in line, line))(gh_failure("/a\n  b", "boom")),
+              (False, "gh pr view (/a b) failed: boom"))
+        found = real_subprocess.CompletedProcess(None, 0, b'{"url": "' + URL3.encode() + b'/files#discussion_r1"}', b"")
+        with patched(subprocess=FakeSubprocess(found)):
+            check("branch_pr normalizes the URL gh returns", lambda: loud(str(repo)), (URL3, ""))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    print(f"selftest: {len(failures)} failure(s): " + "; ".join(failures) if failures else "selftest: all checks passed")
+    return 1 if failures else 0
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--selftest"]:  # the daemon passes no arguments
+        sys.exit(selftest())
     main()

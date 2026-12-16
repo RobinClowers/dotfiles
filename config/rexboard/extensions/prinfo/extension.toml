@@ -1,6 +1,6 @@
 name = "prinfo"
 contract = 1
-description = "The GitHub PR each Claude Code pane is working on, from Claude's own pr-link records"
+description = "The GitHub PR each Claude Code or Pi pane is working on, from Claude's pr-link records, Pi's transcripts, or the branch's PR"
 cmd = ["./adapter"]
 every = 15
 timeout = 10
